@@ -1,0 +1,78 @@
+name: Production smoke QA
+on:
+  push:
+    branches: ['qa/production-smoke']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Install browser test tooling
+        run: |
+          mkdir -p /tmp/sc-qa
+          cd /tmp/sc-qa
+          npm init -y
+          npm install --save-exact playwright@1.51.1 @axe-core/playwright@4.10.2 lighthouse@12.4.0
+          npx playwright install --with-deps chromium firefox webkit
+      - name: Read-only cross-browser and accessibility checks
+        working-directory: /tmp/sc-qa
+        run: |
+          cat > smoke.mjs <<'JS'
+          import {chromium,firefox,webkit} from 'playwright';
+          import AxeBuilder from '@axe-core/playwright';
+          const url='https://santacircle-mu.vercel.app/';
+          let failures=0;
+          for(const [name,engine] of Object.entries({chromium,firefox,webkit})){
+            const browser=await engine.launch();
+            for(const width of [320,390,1440]){
+              const page=await browser.newPage({viewport:{width,height:850},reducedMotion:'reduce'});
+              const errors=[];
+              page.on('pageerror',e=>errors.push(e.message));
+              try{
+                const response=await page.goto(url,{waitUntil:'networkidle',timeout:30000});
+                if(response?.status()!==200)throw Error('Unexpected HTTP status '+response?.status());
+                await page.getByRole('heading',{name:'A little mystery. A lot of joy.'}).waitFor();
+                if(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth))throw Error('Horizontal overflow');
+                const menu=page.getByRole('button',{name:'Menu',exact:true});
+                if(width<=650){
+                  await menu.click();
+                  await page.getByRole('button',{name:'Help',exact:true}).waitFor({state:'visible'});
+                  await page.keyboard.press('Escape');
+                  // Escape handling is on the navigation, so focus it first if needed.
+                  if(await page.getByRole('button',{name:'Close menu',exact:true}).isVisible())await page.getByRole('button',{name:'Close menu',exact:true}).click();
+                }
+                const home=await new AxeBuilder({page}).withTags(['wcag2a','wcag2aa','wcag21a','wcag21aa']).analyze();
+                console.log(JSON.stringify({browser:name,width,screen:'home',violations:home.violations.map(x=>({id:x.id,impact:x.impact,targets:x.nodes.map(n=>n.target)}))}));
+                failures+=home.violations.length;
+                await page.getByRole('button',{name:'Create a circle',exact:true}).click();
+                await page.getByRole('heading',{name:'Welcome to the circle'}).waitFor();
+                await page.getByLabel('Email',{exact:true}).fill('not-an-email');
+                if(await page.getByLabel('Email',{exact:true}).evaluate(el=>el.checkValidity()))throw Error('Email validity');
+                const auth=await new AxeBuilder({page}).withTags(['wcag2a','wcag2aa','wcag21a','wcag21aa']).analyze();
+                console.log(JSON.stringify({browser:name,width,screen:'auth',violations:auth.violations.map(x=>({id:x.id,impact:x.impact,targets:x.nodes.map(n=>n.target)})),pageErrors:errors}));
+                failures+=auth.violations.length+errors.length;
+              }catch(e){failures++;console.error(name,width,e.message)}
+              finally{await page.close()}
+            }
+            await browser.close();
+          }
+          console.log('TOTAL_FAILURES='+failures);
+          if(failures)process.exitCode=1;
+          JS
+          node smoke.mjs
+      - name: Measure mobile and desktop Lighthouse
+        if: always()
+        working-directory: /tmp/sc-qa
+        run: |
+          CHROME_PATH=$(find "$HOME/.cache/ms-playwright" -type f -name chrome | head -1)
+          export CHROME_PATH
+          test -n "$CHROME_PATH"
+          for mode in mobile desktop; do
+            args=""
+            if [ "$mode" = desktop ]; then args="--preset=desktop"; fi
+            npx lighthouse https://santacircle-mu.vercel.app/ $args --chrome-flags="--headless --no-sandbox" --only-categories=performance,accessibility,best-practices,seo --output=json --output-path="/tmp/sc-qa/$mode.json" --quiet
+          done
+          node --input-type=module -e 'import fs from "node:fs"; for (const mode of ["mobile","desktop"]) {const r=JSON.parse(fs.readFileSync(mode+".json")); console.log(JSON.stringify({mode,version:r.lighthouseVersion,scores:Object.fromEntries(Object.entries(r.categories).map(([k,v])=>[k,v.score*100])),metrics:Object.fromEntries(["first-contentful-paint","largest-contentful-paint","total-blocking-time","cumulative-layout-shift","speed-index"].map(k=>[k,r.audits[k]?.displayValue]))}));}'
