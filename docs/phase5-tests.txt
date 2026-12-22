@@ -1,0 +1,70 @@
+
+> santacircle@0.5.0 test
+> node --test test/*.test.mjs
+
+TAP version 13
+# Subtest: valid assignments for 3 participants
+ok 1 - valid assignments for 3 participants
+  ---
+  duration_ms: 7.198504
+  type: 'test'
+  ...
+# Subtest: valid assignments for 4 participants
+ok 2 - valid assignments for 4 participants
+  ---
+  duration_ms: 1.116585
+  type: 'test'
+  ...
+# Subtest: valid assignments for 5 participants
+ok 3 - valid assignments for 5 participants
+  ---
+  duration_ms: 0.919187
+  type: 'test'
+  ...
+# Subtest: valid assignments for 10 participants
+ok 4 - valid assignments for 10 participants
+  ---
+  duration_ms: 4.461504
+  type: 'test'
+  ...
+# Subtest: valid assignments for 50 participants
+ok 5 - valid assignments for 50 participants
+  ---
+  duration_ms: 6.399228
+  type: 'test'
+  ...
+# Subtest: valid assignments for 100 participants
+ok 6 - valid assignments for 100 participants
+  ---
+  duration_ms: 3.939536
+  type: 'test'
+  ...
+# Subtest: invalid rosters rejected
+ok 7 - invalid rosters rejected
+  ---
+  duration_ms: 0.604923
+  type: 'test'
+  ...
+# Subtest: input remains unchanged
+ok 8 - input remains unchanged
+  ---
+  duration_ms: 0.136326
+  type: 'test'
+  ...
+# Subtest: invitation code format
+ok 9 - invitation code format
+  ---
+  duration_ms: 0.639816
+  type: 'test'
+  ...
+1..9
+# tests 9
+# suites 0
+# pass 9
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 90.721712
+app/page.tsx: syntax transpilation passed (not type check)
+app/layout.tsx: syntax transpilation passed (not type check)

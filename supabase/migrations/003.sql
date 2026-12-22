@@ -1,0 +1,48 @@
+-- Serialize account lifecycle against group creation and joining using the auth row.
+create function public.require_live_user() returns uuid language plpgsql security definer set search_path='' as $$
+declare uid uuid:=auth.uid(); begin
+perform 1 from auth.users where id=uid for key share;
+if not found then raise exception 'Sign in required'; end if;
+return uid; end $$;
+revoke all on function public.require_live_user() from public,anon,authenticated;
+-- Wrap all exposed RPCs with live identity checks, including stale JWTs.
+create or replace function public.my_groups() returns jsonb language plpgsql security definer set search_path='' as $$ begin perform public.require_live_user(); return (select coalesce(jsonb_agg(to_jsonb(g) - 'owner' || jsonb_build_object('organizer',g.owner=auth.uid())), '[]'::jsonb) from public.groups g where g.owner=auth.uid() or exists(select 1 from public.members m where m.group_id=g.id and m.user_id=auth.uid())); end $$;
+create or replace function public.create_circle(p_name text,p_code text,p_budget numeric,p_currency text,p_date date,p_participate boolean,p_display text) returns uuid language plpgsql security definer set search_path='' as $$ declare gid uuid; begin perform public.require_live_user(); if auth.uid() is null then raise exception 'Sign in required'; end if; if p_code !~ '^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{8}$' then raise exception 'Invalid code'; end if; insert into public.groups(owner,name,code,budget,currency,exchange_date) values(auth.uid(),trim(p_name),p_code,p_budget,p_currency,p_date) returning id into gid; if p_participate then insert into public.members(group_id,user_id,name) values(gid,auth.uid(),trim(p_display)); end if; return gid; end $$;
+create or replace function public.join_circle(p_code text,p_name text) returns uuid language plpgsql security definer set search_path='' as $$ declare g public.groups%rowtype; begin perform public.require_live_user(); if auth.uid() is null then raise exception 'Sign in required'; end if; select * into g from public.groups where code=upper(trim(p_code)) for update; if not found then raise exception 'Invalid invitation code'; end if; if exists(select 1 from public.members where group_id=g.id and user_id=auth.uid()) then return g.id; end if; if g.status<>'open' then raise exception 'Circle closed'; end if; if (select count(*) from public.members where group_id=g.id)>=100 then raise exception 'Circle full'; end if; insert into public.members(group_id,user_id,name) values(g.id,auth.uid(),trim(p_name)); return g.id; end $$;
+create or replace function public.circle_details(p_id uuid) returns jsonb language plpgsql security definer set search_path='' as $$ declare g public.groups%rowtype; begin perform public.require_live_user(); select * into g from public.groups where id=p_id; if auth.uid() is null or not found or not (g.owner=auth.uid() or exists(select 1 from public.members where group_id=p_id and user_id=auth.uid())) then raise exception 'Not authorized'; end if; return (to_jsonb(g)-'owner') || jsonb_build_object('organizer',g.owner=auth.uid(),'members',(select coalesce(jsonb_agg(jsonb_build_object('id',user_id,'name',name) order by name),'[]') from public.members where group_id=p_id),'profile',(select to_jsonb(m)-'user_id'-'group_id' from public.members m where group_id=p_id and user_id=auth.uid())); end $$;
+create or replace function public.save_preferences(p_id uuid,p_name text,p_interests text[],p_wish text,p_avoid text,p_wishlist text) returns void language plpgsql security definer set search_path='' as $$ begin perform public.require_live_user(); update public.members set name=trim(p_name),interests=p_interests,wish=p_wish,avoid=p_avoid,wishlist=p_wishlist where group_id=p_id and user_id=auth.uid(); if not found then raise exception 'Not authorized'; end if; end $$;
+create or replace function public.remove_member(p_id uuid,p_user uuid) returns void language plpgsql security definer set search_path='' as $$ declare g public.groups%rowtype; begin perform public.require_live_user(); select * into g from public.groups where id=p_id for update; if auth.uid() is null or not found or g.owner<>auth.uid() or g.status<>'open' then raise exception 'Not authorized'; end if; delete from public.members where group_id=p_id and user_id=p_user; end $$;
+create or replace function public.run_draw(p_id uuid) returns void language plpgsql security definer set search_path='' as $$ declare g public.groups%rowtype; ids uuid[]; shuffled uuid[]; n integer; begin perform public.require_live_user(); select * into g from public.groups where id=p_id for update; if auth.uid() is null or not found or g.owner<>auth.uid() then raise exception 'Not authorized'; end if; if g.status='completed' then return; end if; select array_agg(user_id order by user_id) into ids from public.members where group_id=p_id; n:=coalesce(cardinality(ids),0); if n<3 or n>100 then raise exception 'Need 3–100 participants'; end if; loop select array_agg(u order by extensions.gen_random_bytes(32)) into shuffled from unnest(ids) u; exit when not exists(select 1 from generate_subscripts(ids,1) i where ids[i]=shuffled[i]); end loop; insert into public.assignments(group_id,giver,recipient) select p_id,ids[i],shuffled[i] from generate_subscripts(ids,1) i; update public.groups set status='completed' where id=p_id; insert into public.audit_events(group_id,actor,action) values(p_id,auth.uid(),'draw_completed'); end $$;
+create or replace function public.my_match(p_id uuid) returns jsonb language plpgsql security definer set search_path='' as $$ begin perform public.require_live_user(); return (select jsonb_build_object('name',m.name,'interests',m.interests,'wish',m.wish,'avoid',m.avoid,'wishlist',m.wishlist) from public.assignments a join public.members m on m.group_id=a.group_id and m.user_id=a.recipient where a.group_id=p_id and a.giver=auth.uid()); end $$;
+create or replace function public.try_join_circle(p_code text,p_name text) returns jsonb language plpgsql security definer set search_path='' as $$
+declare n integer; gid uuid; begin perform public.require_live_user();
+if auth.uid() is null then raise exception 'Sign in required'; end if;
+insert into public.join_attempts values(auth.uid(),now(),1) on conflict(user_id) do update set attempts=case when public.join_attempts.window_start < now()-interval '10 minutes' then 1 else least(public.join_attempts.attempts+1,100) end, window_start=case when public.join_attempts.window_start < now()-interval '10 minutes' then now() else public.join_attempts.window_start end returning attempts into n;
+if n>15 then return jsonb_build_object('error','Too many attempts. Try again later.'); end if;
+begin gid:=public.join_circle(p_code,p_name); exception when others then return jsonb_build_object('error','Unable to join. Check the code and name, or ask your organizer.'); end;
+return jsonb_build_object('id',gid); end $$;
+create or replace function public.update_circle(p_id uuid,p_name text,p_budget numeric,p_currency text,p_date date) returns void language plpgsql security definer set search_path='' as $$ begin perform public.require_live_user();
+update public.groups set name=trim(p_name),budget=p_budget,currency=p_currency,exchange_date=p_date where id=p_id and owner=auth.uid() and status='open'; if not found then raise exception 'Not authorized or circle closed'; end if; end $$;
+create or replace function public.delete_circle(p_id uuid) returns void language plpgsql security definer set search_path='' as $$ begin perform public.require_live_user();
+perform 1 from public.groups where id=p_id and owner=auth.uid() for update; if not found then raise exception 'Not authorized'; end if;
+delete from public.assignments where group_id=p_id; delete from public.groups where id=p_id; end $$;
+create or replace function public.leave_circle(p_id uuid) returns void language plpgsql security definer set search_path='' as $$ declare g public.groups%rowtype; begin perform public.require_live_user();
+select * into g from public.groups where id=p_id for update; if auth.uid() is null or not found or g.owner=auth.uid() or g.status<>'open' then raise exception 'Cannot leave this circle'; end if;
+delete from public.members where group_id=p_id and user_id=auth.uid(); if not found then raise exception 'Not a member'; end if; end $$;
+-- Delete open memberships; retain completed assignment topology with anonymous tombstones.
+-- Owners must explicitly delete their circles first, to avoid silent event destruction.
+create or replace function public.delete_my_account() returns void language plpgsql security definer set search_path='' as $$
+declare uid uuid:=auth.uid(); g record; begin
+perform 1 from auth.users where id=uid for update;
+if not found then raise exception 'Sign in required'; end if;
+if exists(select 1 from public.groups where owner=uid) then raise exception 'Delete your owned circles first'; end if;
+for g in select gr.id,gr.status from public.groups gr join public.members m on m.group_id=gr.id where m.user_id=uid order by gr.id for update of gr loop
+ if g.status='open' then delete from public.members where group_id=g.id and user_id=uid;
+ else update public.members set name='Former participant',interests='{}',wish='',avoid='',wishlist='' where group_id=g.id and user_id=uid; end if;
+end loop;
+delete from public.audit_events where actor=uid;
+delete from auth.users where id=uid;
+end $$;
+-- Completed membership IDs are pseudonymous historical keys, not live identities.
+alter table public.members drop constraint members_user_id_fkey;
+-- Prevent stale identity access even for SQL read RPCs with no matching rows.

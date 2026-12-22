@@ -1,0 +1,68 @@
+
+> santacircle@0.3.0 test
+> node --test test/*.test.mjs
+
+TAP version 13
+# Subtest: valid assignments for 3 participants
+ok 1 - valid assignments for 3 participants
+  ---
+  duration_ms: 5.350463
+  type: 'test'
+  ...
+# Subtest: valid assignments for 4 participants
+ok 2 - valid assignments for 4 participants
+  ---
+  duration_ms: 1.489712
+  type: 'test'
+  ...
+# Subtest: valid assignments for 5 participants
+ok 3 - valid assignments for 5 participants
+  ---
+  duration_ms: 0.944291
+  type: 'test'
+  ...
+# Subtest: valid assignments for 10 participants
+ok 4 - valid assignments for 10 participants
+  ---
+  duration_ms: 6.362627
+  type: 'test'
+  ...
+# Subtest: valid assignments for 50 participants
+ok 5 - valid assignments for 50 participants
+  ---
+  duration_ms: 10.361235
+  type: 'test'
+  ...
+# Subtest: valid assignments for 100 participants
+ok 6 - valid assignments for 100 participants
+  ---
+  duration_ms: 7.960431
+  type: 'test'
+  ...
+# Subtest: invalid rosters rejected
+ok 7 - invalid rosters rejected
+  ---
+  duration_ms: 0.586113
+  type: 'test'
+  ...
+# Subtest: input remains unchanged
+ok 8 - input remains unchanged
+  ---
+  duration_ms: 0.144758
+  type: 'test'
+  ...
+# Subtest: invitation code format
+ok 9 - invitation code format
+  ---
+  duration_ms: 0.733834
+  type: 'test'
+  ...
+1..9
+# tests 9
+# suites 0
+# pass 9
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 136.839202
