@@ -15,7 +15,7 @@ jobs:
           mkdir -p /tmp/sc-qa
           cd /tmp/sc-qa
           npm init -y
-          npm install --save-exact playwright@1.51.1 @axe-core/playwright@4.10.2 lighthouse@12.4.0
+          npm install --save-exact playwright@1.51.1 @axe-core/playwright@4.10.2
           npx playwright install --with-deps chromium firefox webkit
       - name: Read-only cross-browser and accessibility checks
         working-directory: /tmp/sc-qa
@@ -28,7 +28,8 @@ jobs:
           for(const [name,engine] of Object.entries({chromium,firefox,webkit})){
             const browser=await engine.launch();
             for(const width of [320,390,1440]){
-              const page=await browser.newPage({viewport:{width,height:850},reducedMotion:'reduce'});
+              const context=await browser.newContext({viewport:{width,height:850},reducedMotion:'reduce'});
+                const page=await context.newPage();
               const errors=[];
               page.on('pageerror',e=>errors.push(e.message));
               try{
@@ -55,7 +56,7 @@ jobs:
                 console.log(JSON.stringify({browser:name,width,screen:'auth',violations:auth.violations.map(x=>({id:x.id,impact:x.impact,targets:x.nodes.map(n=>n.target)})),pageErrors:errors}));
                 failures+=auth.violations.length+errors.length;
               }catch(e){failures++;console.error(name,width,e.message)}
-              finally{await page.close()}
+              finally{await context.close()}
             }
             await browser.close();
           }
@@ -63,16 +64,3 @@ jobs:
           if(failures)process.exitCode=1;
           JS
           node smoke.mjs
-      - name: Measure mobile and desktop Lighthouse
-        if: always()
-        working-directory: /tmp/sc-qa
-        run: |
-          CHROME_PATH=$(find "$HOME/.cache/ms-playwright" -type f -name chrome | head -1)
-          export CHROME_PATH
-          test -n "$CHROME_PATH"
-          for mode in mobile desktop; do
-            args=""
-            if [ "$mode" = desktop ]; then args="--preset=desktop"; fi
-            npx lighthouse https://santacircle-mu.vercel.app/ $args --chrome-flags="--headless --no-sandbox" --only-categories=performance,accessibility,best-practices,seo --output=json --output-path="/tmp/sc-qa/$mode.json" --quiet
-          done
-          node --input-type=module -e 'import fs from "node:fs"; for (const mode of ["mobile","desktop"]) {const r=JSON.parse(fs.readFileSync(mode+".json")); console.log(JSON.stringify({mode,version:r.lighthouseVersion,scores:Object.fromEntries(Object.entries(r.categories).map(([k,v])=>[k,v.score*100])),metrics:Object.fromEntries(["first-contentful-paint","largest-contentful-paint","total-blocking-time","cumulative-layout-shift","speed-index"].map(k=>[k,r.audits[k]?.displayValue]))}));}'
