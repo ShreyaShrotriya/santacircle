@@ -1,0 +1,92 @@
+name: Concurrent draw QA
+on:
+  push:
+    branches: ['qa/concurrent-draw']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  concurrency:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: isolated_ci_only
+          POSTGRES_DB: santa_qa
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PGHOST: 127.0.0.1
+      PGPORT: 5432
+      PGUSER: postgres
+      PGPASSWORD: isolated_ci_only
+      PGDATABASE: santa_qa
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: 82d6de4177f56a085985996672b9e37c4fd1691b
+      - name: Initialize isolated schema and exact production migrations
+        run: |
+          psql -v ON_ERROR_STOP=1 <<'SQL'
+          create schema auth;
+          create schema extensions;
+          create role anon nologin;
+          create role authenticated nologin;
+          create table auth.users(id uuid primary key);
+          create function auth.uid() returns uuid language sql stable as $$ select nullif(current_setting('request.jwt.claim.sub',true),'')::uuid $$;
+          grant usage on schema auth to anon,authenticated;
+          grant execute on function auth.uid() to anon,authenticated;
+          SQL
+          for f in supabase/migrations/00[1-4].sql; do psql -v ON_ERROR_STOP=1 -f "$f"; done
+          psql -v ON_ERROR_STOP=1 -c "select version(); select md5(prosrc) as run_draw_md5 from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname='public' and proname='run_draw';"
+      - name: Execute actual overlapping authenticated transactions
+        run: |
+          python3 - <<'PY'
+          import subprocess, time, json, uuid, os
+          def sql(q):
+              return subprocess.check_output(['psql','-X','-v','ON_ERROR_STOP=1','-qAt','-c',q],text=True).strip()
+          for n in [3,100]:
+              gid=str(uuid.uuid4())
+              users=[str(uuid.uuid4()) for _ in range(n)]
+              owner=users[0]
+              code='QATEST' + ('23' if n==3 else '24')
+              sql("insert into auth.users values "+','.join("('%s')"%u for u in users)+"; insert into public.groups(id,owner,name,code) values ('%s','%s','Concurrency QA','%s');"%(gid,owner,code)+" insert into public.members(group_id,user_id,name) values "+','.join("('%s','%s','QA %d')"%(gid,u,i+1) for i,u in enumerate(users))+";")
+              common="begin; set local role authenticated; set local statement_timeout='20s'; select set_config('request.jwt.claim.sub','%s',true); select public.run_draw('%s');"%(owner,gid)
+              # Hold the first transaction open after drawing. Second session must wait on the row lock.
+              a=subprocess.Popen(['psql','-X','-v','ON_ERROR_STOP=1','-qAt','-c',common+" select pg_sleep(6); commit;"],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env={**os.environ,'PGAPPNAME':'sc_qa_a'})
+              try:
+                  deadline=time.monotonic()+5
+                  while time.monotonic()<deadline:
+                      if sql("select count(*) from pg_stat_activity where application_name='sc_qa_a' and wait_event='PgSleep'")=='1': break
+                      if a.poll() is not None: raise AssertionError("Session A ended before overlap")
+                      time.sleep(.1)
+                  else: raise AssertionError("Session A failed to reach sleep")
+                  b=subprocess.Popen(['psql','-X','-v','ON_ERROR_STOP=1','-qAt','-c',common+" commit;"],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env={**os.environ,'PGAPPNAME':'sc_qa_b'})
+                  try:
+                      blocked=False
+                      deadline=time.monotonic()+4
+                      while time.monotonic()<deadline:
+                          state=sql("select count(*) from pg_stat_activity b join pg_stat_activity a on a.pid=any(pg_blocking_pids(b.pid)) where b.application_name='sc_qa_b' and a.application_name='sc_qa_a' and b.wait_event_type='Lock'")
+                          if state=='1': blocked=True;break
+                          if b.poll() is not None: break
+                          time.sleep(.1)
+                      assert blocked,"No observed lock contention between independent sessions"
+                      ao,ae=a.communicate(timeout=25);bo,be=b.communicate(timeout=25)
+                      assert a.returncode==0 and b.returncode==0,(ae,be)
+                      result=json.loads(sql("select json_build_object('participants',%d,'status',(select status from public.groups where id='%s'),'assignments',count(*),'givers',count(distinct giver),'recipients',count(distinct recipient),'self_matches',count(*) filter(where giver=recipient),'draw_events',(select count(*) from public.audit_events where group_id='%s' and action='draw_completed')) from public.assignments where group_id='%s'"%(n,gid,gid,gid)))
+                      assert result==dict(participants=n,status='completed',assignments=n,givers=n,recipients=n,self_matches=0,draw_events=1),result
+                      print(json.dumps({**result,'observed_lock_wait':blocked,'both_transactions_committed':True}),flush=True)
+                  finally:
+                      if b.poll() is None: b.kill();b.wait()
+              finally:
+                  if a.poll() is None: a.kill();a.wait()
+          print('CONCURRENT_DRAW_PASS: 3 and 100 participants; actual lock contention observed')
+          PY
